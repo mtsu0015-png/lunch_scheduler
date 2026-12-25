@@ -12,9 +12,9 @@ from calendar_exporter import (
     OutlookEventRecord,
     build_batch_tag,
     delete_records_from_classic_outlook,
-    find_registered_in_classic_outlook,
     register_to_classic_outlook,
     save_ics_file,
+    search_registered_in_classic_outlook,
 )
 from lunch_parser import LunchSlot, ParsedScheduleData, parse_both_pdfs
 
@@ -42,8 +42,8 @@ class BulkDeleteDialog(tk.Toplevel):
         super().__init__(parent)
         self.parent = parent
         self.title("登録済み予定の一括削除（取り消し）")
-        self.geometry("760x560")
-        self.minsize(640, 460)
+        self.geometry("880x610")
+        self.minsize(720, 500)
         self.transient(parent)
         self.grab_set()
 
@@ -53,6 +53,8 @@ class BulkDeleteDialog(tk.Toplevel):
         self.month_var = tk.StringVar(value=str(default_month))
         self.scope_var = tk.StringVar(value="all")  # "all" or "group"
         self.group_var = tk.StringVar(value=default_group)
+        self.include_all_cals_var = tk.BooleanVar(value=True)
+        self.include_loose_var = tk.BooleanVar(value=True)
         self.available_groups = available_groups
 
         self._build_ui()
@@ -103,25 +105,46 @@ class BulkDeleteDialog(tk.Toplevel):
         )
         combo.pack(side=tk.LEFT, padx=6)
 
+        row4 = ttk.Frame(cond_frame)
+        row4.pack(fill=tk.X, pady=(6, 0))
+        ttk.Checkbutton(
+            row4,
+            text="全カレンダーを検索（サブ予定表・別アカウント含む）",
+            variable=self.include_all_cals_var,
+        ).pack(side=tk.LEFT, padx=(0, 16))
+        ttk.Checkbutton(
+            row4,
+            text="旧版・本文読取不可の予定も含める（カテゴリ「社食」/旧ID一致）",
+            variable=self.include_loose_var,
+        ).pack(side=tk.LEFT)
+
         # 2. 検索結果プレビュー
         res_frame = ttk.LabelFrame(self, text="削除候補の予定一覧（クラシック Outlook）", padding=8)
         res_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
 
-        cols = ("start", "group", "subject")
+        cols = ("start", "calendar", "group", "reason", "subject")
         self.tree = ttk.Treeview(res_frame, columns=cols, show="headings", selectmode="none")
         self.tree.heading("start", text="日時")
+        self.tree.heading("calendar", text="カレンダー")
         self.tree.heading("group", text="グループ")
+        self.tree.heading("reason", text="一致条件")
         self.tree.heading("subject", text="予定タイトル")
-        self.tree.column("start", width=150, anchor=tk.CENTER)
-        self.tree.column("group", width=170, anchor=tk.W)
-        self.tree.column("subject", width=360, anchor=tk.W)
+        self.tree.column("start", width=130, anchor=tk.CENTER)
+        self.tree.column("calendar", width=170, anchor=tk.W)
+        self.tree.column("group", width=130, anchor=tk.W)
+        self.tree.column("reason", width=115, anchor=tk.CENTER)
+        self.tree.column("subject", width=270, anchor=tk.W)
 
         y_scroll = ttk.Scrollbar(res_frame, orient=tk.VERTICAL, command=self.tree.yview)
-        self.tree.configure(yscrollcommand=y_scroll.set)
-        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        y_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        x_scroll = ttk.Scrollbar(res_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
+        self.tree.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
+        self.tree.grid(row=0, column=0, sticky=tk.NSEW)
+        y_scroll.grid(row=0, column=1, sticky=tk.NS)
+        x_scroll.grid(row=1, column=0, sticky=tk.EW)
+        res_frame.rowconfigure(0, weight=1)
+        res_frame.columnconfigure(0, weight=1)
 
-        btn_row = ttk.Frame(self, padding=(10, 2, 10, 6))
+        btn_row = ttk.Frame(self, padding=(10, 2, 10, 4))
         btn_row.pack(fill=tk.X)
         self.delete_btn = ttk.Button(
             btn_row,
@@ -133,13 +156,18 @@ class BulkDeleteDialog(tk.Toplevel):
         self.status_var = tk.StringVar(value="「対象を検索」を押して削除候補を確認してください。")
         ttk.Label(btn_row, textvariable=self.status_var).pack(side=tk.LEFT)
 
+        self.diag_var = tk.StringVar(value="")
+        ttk.Label(self, textvariable=self.diag_var, foreground="#555555", justify=tk.LEFT).pack(
+            anchor=tk.W, padx=12, pady=(0, 4)
+        )
+
         # 3. 新しい Outlook / Web / Teams 向けの取り消し案内
         new_outlook_frame = ttk.LabelFrame(
             self,
             text="新しい Outlook / Web版 / Teams（.ics 取込）で間違えた場合",
             padding=8,
         )
-        new_outlook_frame.pack(fill=tk.X, padx=10, pady=(4, 10))
+        new_outlook_frame.pack(fill=tk.X, padx=10, pady=(2, 10))
 
         self.tag_info_var = tk.StringVar()
         ttk.Label(new_outlook_frame, textvariable=self.tag_info_var, justify=tk.LEFT).pack(
@@ -177,7 +205,8 @@ class BulkDeleteDialog(tk.Toplevel):
         self.tag_var.set(tag)
         self.tag_info_var.set(
             "① 専用カレンダー（例：「社食スケジュール」）に取り込んだ場合：カレンダーを削除するだけで一括消去できます。\n"
-            "② メインの予定表に取り込んだ場合：Outlook の検索欄に下のタグを入力 → 結果を Ctrl+A で全選択 → Delete キーで削除してください。"
+            "② メイン予定表に取り込んだ場合：クラシック版は「表示→ビューの変更→一覧」で検索後に全選択(Ctrl+A)→Delete。\n"
+            "　 新しい Outlook / Web版は下のタグで検索し、Ctrl を押しながら複数選択して削除してください。"
         )
 
     def _copy_tag(self) -> None:
@@ -207,21 +236,56 @@ class BulkDeleteDialog(tk.Toplevel):
         self.tree.delete(*self.tree.get_children())
         self.found_records = []
         self.delete_btn.config(state=tk.DISABLED)
+        self.diag_var.set("検索中...")
         self.config(cursor="watch")
         self.update_idletasks()
         try:
-            records = find_registered_in_classic_outlook(y, m, group_filter=grp_filter)
-            self.found_records = records
-            for i, rec in enumerate(records):
+            res = search_registered_in_classic_outlook(
+                y,
+                m,
+                group_filter=grp_filter,
+                include_all_calendars=self.include_all_cals_var.get(),
+                include_loose_match=self.include_loose_var.get(),
+            )
+            self.found_records = res.records
+            for i, rec in enumerate(res.records):
                 time_disp = f"{rec.start_str}～{rec.end_str}" if rec.end_str else rec.start_str
-                self.tree.insert("", tk.END, iid=str(i), values=(time_disp, rec.group, rec.subject))
-            if records:
-                self.status_var.set(f"{len(records)} 件の対象予定が見つかりました。")
+                self.tree.insert(
+                    "",
+                    tk.END,
+                    iid=str(i),
+                    values=(time_disp, rec.calendar_name, rec.group, rec.match_reason, rec.subject),
+                )
+
+            cal_count = len(res.searched_calendars)
+            cal_names = "、".join(res.searched_calendars[:4])
+            if cal_count > 4:
+                cal_names += f" ほか{cal_count - 4}件"
+            methods_str = "/".join(res.methods_used) if res.methods_used else "-"
+            diag_lines = [
+                f"診断: 検索カレンダー {cal_count}件 ({cal_names}) / {y}年{m}月の全予定 {res.total_items_in_month}件 / 方式: {methods_str} / 読取エラー: {res.read_errors}件"
+            ]
+            if res.error_samples:
+                diag_lines.append("エラー例: " + " | ".join(res.error_samples[:2]))
+            if not res.records:
+                if res.total_items_in_month == 0:
+                    diag_lines.append(
+                        f"ヒント: {y}年{m}月の予定が0件です。まだクラシック Outlook に登録されていないか、新しい Outlook / Web版側に入っている可能性があります。"
+                    )
+                elif res.subject_hint_count > 0:
+                    diag_lines.append(
+                        f"ヒント: 件名に「社食」を含む予定が {res.subject_hint_count}件 ありますがタグ/カテゴリが一致しませんでした。Outlook 側でご確認ください。"
+                    )
+            self.diag_var.set("\n".join(diag_lines))
+
+            if res.records:
+                self.status_var.set(f"{len(res.records)} 件の対象予定が見つかりました。")
                 self.delete_btn.config(state=tk.NORMAL)
             else:
                 self.status_var.set("該当する社食予定は見つかりませんでした。")
         except Exception as exc:
             self.status_var.set("検索に失敗しました。")
+            self.diag_var.set("")
             messagebox.showerror("Outlook 検索エラー", str(exc), parent=self)
         finally:
             self.config(cursor="")
@@ -562,7 +626,7 @@ class LunchSchedulerApp(tk.Tk):
         self.config(cursor="watch")
         self.update_idletasks()
         try:
-            added, skipped = register_to_classic_outlook(
+            added, skipped, cal_label = register_to_classic_outlook(
                 slots=slots,
                 title_template=self.title_tpl_var.get(),
                 reminder_minutes=REMINDER_OPTIONS.get(self.reminder_var.get()),
@@ -572,6 +636,7 @@ class LunchSchedulerApp(tk.Tk):
             messagebox.showinfo(
                 "一括登録完了",
                 f"Outlook / Teams 予定表への一括登録が完了しました。\n"
+                f"登録先カレンダー: {cal_label}\n"
                 f"新規登録: {added} 件 / 重複スキップ: {skipped} 件\n"
                 f"予定の表示: {show_as_text}\n\n"
                 "※間違えた場合は「登録済みを一括削除（取り消し）」ボタンでまとめて削除できます。",
@@ -628,7 +693,7 @@ class LunchSchedulerApp(tk.Tk):
                 "予定表 →「予定表を追加」→「ファイルからアップロード」→ .ics を選択して「インポート」\n\n"
                 "【間違えたときに一括削除しやすくするコツ】\n"
                 "・「社食スケジュール」等の専用カレンダーに取り込むと、カレンダー削除で一括消去できます。\n"
-                f"・メインの予定表に取り込んだ場合は、検索欄に {batch_tag} と入力 → 全選択 → Delete で削除できます。",
+                f"・メイン予定表に取り込んだ場合は、検索欄に {batch_tag} と入力して削除できます。",
             )
         except Exception as exc:
             messagebox.showerror("保存エラー", str(exc))
@@ -657,9 +722,9 @@ class LunchSchedulerApp(tk.Tk):
             "（※新しい Outlook は .ics のダブルクリックでは開きません）\n\n"
             "■ 間違えた場合の一括削除\n"
             "・「登録済みを一括削除（取り消し）」ボタンで対象年月を指定すると、\n"
-            "　このツールが登録した社食予定だけを検索して一括削除できます（クラシック Outlook）。\n"
+            "　全カレンダーから社食予定を検索して一括削除できます（クラシック Outlook）。\n"
             "・新しい Outlook / Web版では、専用カレンダー削除または検索タグ\n"
-            "　「[LunchScheduler:YYYY-MM]」での一括検索削除が利用できます。",
+            "　「[LunchScheduler:YYYY-MM]」での検索削除が利用できます。",
         )
 
 

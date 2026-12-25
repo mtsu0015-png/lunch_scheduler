@@ -9,6 +9,7 @@ from calendar_exporter import (
     build_event_subject,
     build_event_uid,
     build_group_tag,
+    classify_lunch_match,
     extract_group_from_body,
     generate_ics_content,
     matches_delete_filter,
@@ -47,7 +48,6 @@ class TestLunchScheduler(unittest.TestCase):
         subj = build_event_subject(slot, "社食：{menu}")
         self.assertEqual(subj, "社食：テストメニュー")
 
-        # 既定値で「空き時間」になっていることを検証
         ics = generate_ics_content([slot], reminder_minutes=10)
         self.assertIn("BEGIN:VCALENDAR", ics)
         self.assertIn("BEGIN:VTIMEZONE", ics)
@@ -61,11 +61,10 @@ class TestLunchScheduler(unittest.TestCase):
         self.assertIn(f"UID:{uid1}", ics)
         self.assertIn("END:VCALENDAR", ics)
 
-        # 75オクテット折り返しチェック（日本語文字を壊していないか）
         for ln in ics.split("\r\n"):
             self.assertLessEqual(len(ln.encode("utf-8")), 75)
 
-    def test_bulk_delete_tag_matching(self) -> None:
+    def test_bulk_delete_tag_and_fallback_matching(self) -> None:
         slot_a = LunchSlot(dt.date(2027, 1, 5), dt.time(12, 15), dt.time(13, 0), "グループA", "カレー")
         slot_b = LunchSlot(dt.date(2027, 1, 6), dt.time(11, 30), dt.time(12, 15), "グループB", "丼")
         slot_feb = LunchSlot(dt.date(2027, 2, 1), dt.time(12, 15), dt.time(13, 0), "グループA", "パスタ")
@@ -73,21 +72,31 @@ class TestLunchScheduler(unittest.TestCase):
         body_a = build_event_description(slot_a)
         body_b = build_event_description(slot_b)
         body_feb = build_event_description(slot_feb)
+        body_v1 = "メニュー：カレー\nグループ：グループA\n時間帯：12:15～13:00\n\n[ID:lunch-0123456789abcdef01234567]"
         body_normal = "通常の打ち合わせ予定"
 
         self.assertIn(build_batch_tag(2027, 1), body_a)
         self.assertIn(build_group_tag("グループA"), body_a)
         self.assertEqual(extract_group_from_body(body_a), "グループA")
+        self.assertEqual(extract_group_from_body(body_v1), "グループA")
 
-        # 月全体指定（グループ誤選択の取り消し）
         self.assertTrue(matches_delete_filter(body_a, 2027, 1, group_filter=None))
         self.assertTrue(matches_delete_filter(body_b, 2027, 1, group_filter=None))
         self.assertFalse(matches_delete_filter(body_feb, 2027, 1, group_filter=None))
         self.assertFalse(matches_delete_filter(body_normal, 2027, 1, group_filter=None))
 
-        # グループ指定
         self.assertTrue(matches_delete_filter(body_a, 2027, 1, group_filter="グループA"))
         self.assertFalse(matches_delete_filter(body_b, 2027, 1, group_filter="グループA"))
+
+        # classify_lunch_match のフォールバック検証
+        self.assertEqual(classify_lunch_match(body_a, "社食", 2027, 1), "タグ一致")
+        self.assertEqual(classify_lunch_match(body_v1, "", 2027, 1, include_loose_match=True), "旧ID一致")
+        self.assertIsNone(classify_lunch_match(body_v1, "", 2027, 1, include_loose_match=False))
+        self.assertEqual(
+            classify_lunch_match("", "社食", 2027, 1, include_loose_match=True, body_read_failed=True),
+            "カテゴリ一致(本文読取不可)",
+        )
+        self.assertIsNone(classify_lunch_match(body_normal, "", 2027, 1, include_loose_match=True))
 
 
 if __name__ == "__main__":
