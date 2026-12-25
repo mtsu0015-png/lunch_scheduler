@@ -33,8 +33,8 @@ jobs:
         run: python test_lunch_parser.py
 
       - name: Build EXE with PyInstaller
-        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --collect-all pdfplumber --collect-all pdfminer --hidden-import win32com.client --hidden-import pythoncom --hidden-import pywintypes --name LunchScheduler gui_app.py
-
+        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --collect-all pdfplumber --collect-all pdfminer --hidden-import win32com.client --hidden-import pythoncom --hidden-import pywintypes --hidden-import win32timezone --name LunchScheduler gui_app.py
+      
       - name: Upload LunchScheduler.exe
         uses: actions/upload-artifact@v7
         with:
